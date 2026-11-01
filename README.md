@@ -28,6 +28,7 @@ No cloud account required — communicates directly with the inverter on your lo
 | Power Control Mode | Sensor | Active control mode label |
 | Operating Hours | Sensor | Total operating hours |
 | **Power Limit** | **Number** | **Set power limit 0–100 % via slider** |
+| **Power Limit (W)** | **Number** | **Set an absolute limit up to the detected inverter maximum** |
 
 ---
 
@@ -35,7 +36,7 @@ No cloud account required — communicates directly with the inverter on your lo
 
 1. **SMA Sunny Boy** inverter with Modbus TCP enabled.
 2. The inverter must be reachable on your local network (fixed IP recommended).
-3. *(Optional)* Your **SMA Grid Guard code** (numeric, typically printed on a label inside the inverter) — required only if you want to **control** the power limit. Reading sensor data works without it.
+3. *(Optional)* Your **SMA Grid Guard code** (numeric, obtained from SMA) — required only if you want to **control** the power limit. Reading sensor data works without it.
 
 ### Enabling Modbus TCP on the inverter
 
@@ -44,16 +45,16 @@ No cloud account required — communicates directly with the inverter on your lo
 - Set **Modbus TCP** to **Enabled**
 - Note the **Unit ID** (default: `3`)
 
-### Enabling external power limit control
+### Power limit control mode
 
-For the power limit slider to have any effect, the inverter must be set to accept external setpoints:
+The integration selects the manual control mode through register `40210` when a number is changed:
 
-- Log into the SMA web interface with **installer rights**
-- Navigate to **Device Parameters → Active Power → Operating mode active power setpoint**  
-  *(Dutch: **Apparaatparameters → Bedrijfsmodus voorinstelling actief vermogen**)*
-- Set the value to **External preset** *(Dutch: **Externe voorinstelling**)*
+| Control changed | Setpoint register | Mode written to 40210 |
+|---|---|---|
+| Power Limit (%) | 40214 | 1078 — Manual (%) |
+| Power Limit (W) | 40212 | 1077 — Manual (W) |
 
-Without this setting, Modbus write commands for the power limit are silently ignored by the inverter.
+The most recently changed control takes effect. Both numbers display the same active ceiling in their respective units after refresh. The **Power Control Mode** sensor shows the inverter's reported mode. Another controller can change that mode or limit.
 
 ---
 
@@ -109,6 +110,24 @@ target:
 data:
   value: 50
 ```
+
+### Set an absolute Watt limit
+
+The **Power Limit (W)** number accepts whole Watts, such as `800` or `4000`:
+
+```yaml
+action: number.set_value
+target:
+  entity_id: number.sma_sunny_boy_power_limit_w
+data:
+  value: 800
+```
+
+Changing this control automatically selects Watt mode. Changing the percentage slider selects percentage mode again; no separate mode selector is required. On a 4000 W inverter, 800 W corresponds to 20%. This is a ceiling on inverter AC output; actual output depends on sunlight and other device limits.
+
+The upper bound comes from register `30203`, the maximum active power reported in OK status, rather than an assumed 4000 W. For example, the range is 0–1500 W on a device reporting 1500 W, and 0–6000 W on one reporting 6000 W. The last positive reading is retained in memory during standby. After a restart with no valid capacity reading yet, the Watt control stays unavailable until a positive reading arrives. It does not guess the inverter rating.
+
+The device must support registers `40210`, `40212` and `40214` with the listed modes. SMA register support varies by model and firmware; automatic capacity detection alone does not establish compatibility with every Sunny Boy model. These registers were read successfully on the installed SB 4.0-1AV-41; other models require verification against their device-specific SMA register list.
 
 > **Note:** The Grid Guard code is required for the write to succeed. The inverter may reset the limit after a restart or on the next communication cycle depending on firmware.
 
@@ -242,20 +261,28 @@ Other Sunny Boy models should work as long as they support Modbus TCP and use th
 
 **Power limit write fails / no effect**
 - The Grid Guard code is required. It is a numeric code (not the user or installer web password).
-- Verify the code is correct — wrong codes are silently ignored by the inverter.
+- Verify the code is correct and check inverter events; a write acknowledgement does not guarantee that write access was granted.
 - Some firmware versions require the code to be entered within a short time window.
 
 **Intermittent `Modbus write exception 0x01 at address 40214` when using the slider**
 - `0x01` means the inverter rejected the function in its current state; it does not by itself identify the cause. Since the same command may succeed later, write timing or write-access readiness may be involved.
 - The integration spaces parameter writes by one second and retries rejected power writes (`0x01` or `0x06`) up to three attempts, with waits of one and two seconds. A slider change can therefore take several seconds.
 - Grid Guard login acknowledgements are checked. Login itself is not automatically retried. An acknowledgement confirms receipt, not that the code grants access.
-- If all attempts fail, the error remains visible. Check the Grid Guard code, inverter events, external control setting, and whether another controller is writing to the inverter.
+- If all attempts fail, the error remains visible. Check the Grid Guard code, inverter events, reported control mode, and whether another controller is writing to the inverter.
 
 **Sensors show `Unknown`**
 - The inverter may be in night mode (no sun). Registers return invalid sentinel values (0xFFFF 0xFFFF) which the integration converts to `None`/`Unknown`.
 
 **High polling errors in the log**
 - Increase the update interval (default 30 s). The inverter's Modbus server may be slow to respond.
+
+---
+
+## Technical references
+
+- [SMA Modbus Interface for Sunny Boy / Sunny Tripower, version 1.4](https://devicelib.my-gekko.com/download_docu.php?ext=pdf&fname=SMA_Modbus-TI-en-14.pdf&id_pk=304): register 30203 (page 21), status registers 30835–30839 (page 51), and writable control registers 40210–40214 (page 52). Check the device-specific list for the installed model and firmware.
+- The config read batch starts at `40210` and reads six words, covering exactly the three U32 control registers. The previous `40209` start was rejected by the installed inverter.
+
 
 ---
 

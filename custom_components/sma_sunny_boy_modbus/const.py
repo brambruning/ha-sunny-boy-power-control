@@ -22,7 +22,7 @@ DEFAULT_DEVICE_NAME = "SMA Sunny Boy"
 
 # Status / identification
 REG_DEVICE_STATUS   = 30201   # U32 ENUM  — device operating status
-REG_NOMINAL_POWER   = 30203   # U32 FIX0  — rated AC output power (W)
+REG_NOMINAL_POWER   = 30203   # U32 FIX0  — maximum active power in OK status (W); 0 in other states
 
 # Energy yield
 REG_TOTAL_YIELD     = 30513   # U64 Wh    — lifetime energy yield
@@ -84,5 +84,5 @@ READ_BATCHES = [
     (30773, 36),   # real power, AC voltage, current, frequency
     (30833, 10),   # power mode status, setpoints
     (30951, 6),    # temperature
-    (40209, 8),    # active power mode config, limit W, limit %
+    (40210, 6),    # active power mode config, limit W, limit %
 ]

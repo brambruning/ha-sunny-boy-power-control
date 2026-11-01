@@ -265,10 +265,11 @@ class SMAModbusClient:
 
     # ── High-level data API ───────────────────────────────────────────────
 
-    async def read_all_data(self) -> dict:
+    async def read_all_data(self, nominal_power: int | None = None) -> dict:
         """
         Read all sensor data from the inverter.
         Returns a dict with parsed, scaled values.
+        nominal_power may supply the last known positive capacity during standby.
         Raises SMAModbusError on communication failure.
         """
         regs: dict[int, int] = {}
@@ -333,7 +334,11 @@ class SMAModbusClient:
         device_status_code = u32(REG_DEVICE_STATUS) or 0
         device_status = DEVICE_STATUS_LABELS.get(device_status_code, f"Unknown ({device_status_code})")
 
-        nominal_power = u32(REG_NOMINAL_POWER) or 4000
+        reported_power = u32(REG_NOMINAL_POWER)
+        if reported_power is not None and reported_power > 0:
+            nominal_power = reported_power
+        if nominal_power is not None and nominal_power <= 0:
+            nominal_power = None
 
         # ── Power limit state ─────────────────────────────────────────────
         mode_code = u32(REG_POWER_MODE_STATUS)
@@ -343,11 +348,6 @@ class SMAModbusClient:
         sp_watt = u32(REG_SETPOINT_WATT)
         sp_percent = u32(REG_SETPOINT_PERCENT)
 
-        # cfg_mode (40210) may revert to EXTERNAL after the Grid Guard session
-        # expires, even though the limit written to cfg_percent (40214) persists
-        # and the inverter continues to honour it. Always use cfg_percent as the
-        # authoritative percentage value; fall back to sp_percent only when
-        # cfg_percent is not available.
         active_mode = cfg_mode if cfg_mode is not None else mode_code
 
         _LOGGER.debug(
@@ -356,26 +356,26 @@ class SMAModbusClient:
             mode_code, cfg_mode, cfg_percent, sp_percent, cfg_watt, sp_watt,
         )
 
-        effective_percent: Optional[float] = (
-            float(cfg_percent) if cfg_percent is not None
-            else float(sp_percent) if sp_percent is not None
-            else None
-        )
-
+        # Only the setpoint belonging to the active mode is authoritative.
+        # The other config register retains an old, inactive setting.
+        effective_percent: Optional[float] = None
         effective_watt: Optional[int] = None
-        if active_mode == POWER_MODE_WATT:
-            effective_watt = cfg_watt
+        if active_mode == POWER_MODE_PERCENT:
+            effective_percent = cfg_percent if cfg_percent is not None else sp_percent
+        elif active_mode == POWER_MODE_WATT:
+            effective_watt = cfg_watt if cfg_watt is not None else sp_watt
+        elif active_mode == POWER_MODE_OFF:
+            effective_percent = 100.0
         elif active_mode in (POWER_MODE_EXTERNAL, POWER_MODE_ANALOG, POWER_MODE_DIGITAL):
             effective_watt = sp_watt
+            if effective_watt is None:
+                effective_percent = sp_percent
 
-        if effective_watt is None and effective_percent is not None:
-            effective_watt = round(nominal_power * (effective_percent / 100))
-        if effective_percent is None and effective_watt is not None:
-            effective_percent = round((effective_watt / nominal_power) * 100, 1)
-        if effective_watt is None:
-            effective_watt = cfg_watt or nominal_power
-        if effective_percent is None:
-            effective_percent = 100.0
+        if nominal_power is not None:
+            if effective_watt is None and effective_percent is not None:
+                effective_watt = round(nominal_power * effective_percent / 100)
+            elif effective_percent is None and effective_watt is not None:
+                effective_percent = round(effective_watt / nominal_power * 100, 1)
 
         return {
             "real_power": real_power,
@@ -390,7 +390,7 @@ class SMAModbusClient:
             "device_status_code": device_status_code,
             "nominal_power": nominal_power,
             "power_limit_percent": effective_percent,
-            "power_limit_percent_cfg": float(cfg_percent) if cfg_percent is not None else 100.0,
+            "power_limit_percent_cfg": float(cfg_percent) if cfg_percent is not None else None,
             "power_limit_watt": effective_watt,
             "power_mode": POWER_MODE_LABELS.get(active_mode, f"Unknown ({active_mode})") if active_mode is not None else "Unknown",
             "power_mode_code": active_mode,

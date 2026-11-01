@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -46,6 +48,7 @@ class SMACoordinator(DataUpdateCoordinator[dict]):
         scan_interval: int = conf.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
 
         self._modbus_lock = asyncio.Lock()
+        self._nominal_power: int | None = None
 
         super().__init__(
             hass,
@@ -67,7 +70,8 @@ class SMACoordinator(DataUpdateCoordinator[dict]):
             client = self._make_client()
             try:
                 await client.connect()
-                data = await client.read_all_data()
+                data = await client.read_all_data(self._nominal_power)
+                self._nominal_power = data["nominal_power"]
                 data["last_updated"] = dt_util.now()
                 return data
             except SMAModbusError as exc:
@@ -92,9 +96,19 @@ class SMACoordinator(DataUpdateCoordinator[dict]):
 
         await self.async_request_refresh()
 
-    async def async_set_power_limit_watt(self, watts: int) -> None:
-        """Write a Watt-based power limit to the inverter."""
+    async def async_set_power_limit_watt(self, watts: float) -> None:
+        """Write a Watt-based power limit within the detected inverter capacity."""
         async with self._modbus_lock:
+            nominal_power = self._nominal_power
+            if nominal_power is None:
+                raise ServiceValidationError(
+                    "Inverter maximum power is unknown; wait for a successful reading "
+                    "while the inverter is operating."
+                )
+            if not math.isfinite(watts) or not 0 <= watts <= nominal_power:
+                raise ServiceValidationError(
+                    f"Power limit must be between 0 and {nominal_power} W"
+                )
             client = self._make_client()
             try:
                 await client.connect()
