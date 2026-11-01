@@ -245,6 +245,12 @@ Other Sunny Boy models should work as long as they support Modbus TCP and use th
 - Verify the code is correct — wrong codes are silently ignored by the inverter.
 - Some firmware versions require the code to be entered within a short time window.
 
+**Intermittent `Modbus write exception 0x01 at address 40214` when using the slider**
+- `0x01` means the inverter rejected the function in its current state; it does not by itself identify the cause. Since the same command may succeed later, write timing or write-access readiness may be involved.
+- The integration spaces parameter writes by one second and retries rejected power writes (`0x01` or `0x06`) up to three attempts, with waits of one and two seconds. A slider change can therefore take several seconds.
+- Grid Guard login acknowledgements are checked. Login itself is not automatically retried. An acknowledgement confirms receipt, not that the code grants access.
+- If all attempts fail, the error remains visible. Check the Grid Guard code, inverter events, external control setting, and whether another controller is writing to the inverter.
+
 **Sensors show `Unknown`**
 - The inverter may be in night mode (no sun). Registers return invalid sentinel values (0xFFFF 0xFFFF) which the integration converts to `None`/`Unknown`.
 

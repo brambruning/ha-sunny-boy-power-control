@@ -44,6 +44,22 @@ class SMAModbusError(Exception):
     """Raised when a Modbus communication error occurs."""
 
 
+class SMAModbusWriteError(SMAModbusError):
+    """A write rejected by the inverter, with its Modbus exception code."""
+
+    def __init__(self, address: int, code: int) -> None:
+        self.address = address
+        self.code = code
+        super().__init__(
+            f"Modbus write exception 0x{code:02X} at address {address}"
+        )
+
+
+# Conservative spacing for parameter writes, including Grid Guard login.
+_WRITE_DELAY = 1.0
+_WRITE_ATTEMPTS = 3
+
+
 class SMAModbusClient:
     """
     Async Modbus TCP client that mirrors the SMA Sunny Boy PHP implementation.
@@ -173,7 +189,9 @@ class SMAModbusClient:
             raw_header = await asyncio.wait_for(
                 self._reader.readexactly(6), timeout=self._timeout
             )
-            _, _, length = struct.unpack(">HHH", raw_header)
+            response_tid, protocol, length = struct.unpack(">HHH", raw_header)
+            if response_tid != tid or protocol != 0 or not 2 <= length <= 254:
+                raise SMAModbusError(f"Invalid write response header at address {address}")
             body = await asyncio.wait_for(
                 self._reader.readexactly(length), timeout=self._timeout
             )
@@ -182,44 +200,43 @@ class SMAModbusClient:
         except asyncio.IncompleteReadError as exc:
             raise SMAModbusError(f"Connection closed writing address {address}") from exc
 
-        if len(body) >= 2 and body[1] >= 0x80:
-            exc_code = body[2] if len(body) > 2 else 0
-            raise SMAModbusError(
-                f"Modbus write exception 0x{exc_code:02X} at address {address}"
-            )
+        if body[0] != self._unit_id:
+            raise SMAModbusError(f"Invalid write response unit at address {address}")
+        if len(body) == 3 and body[1] == 0x90:
+            raise SMAModbusWriteError(address, body[2])
+        expected = struct.pack(">BBHH", self._unit_id, 0x10, address, 2)
+        if body != expected:
+            raise SMAModbusError(f"Invalid write acknowledgement at address {address}")
 
     async def _login_grid_guard(self, password: str) -> None:
-        """Write the SMA Grid Guard code to unlock protected registers."""
-        if not password or not password.isdigit():
-            raise SMAModbusError(
-                "Grid Guard code must be a numeric string"
-            )
+        """Write the SMA Grid Guard code and validate its acknowledgement."""
+        if not password or not password.isascii() or not password.isdigit():
+            raise SMAModbusError("Grid Guard code must be a numeric string")
         code = int(password)
-        high_word = (code >> 16) & 0xFFFF
-        low_word = code & 0xFFFF
+        if not 0 < code <= 0xFFFFFFFF:
+            raise SMAModbusError("Grid Guard code must be between 1 and 4294967295")
+        # Never automatically retry login: incorrect codes can trigger a lockout.
+        await self._write_u32_register(SMA_LOGIN_REGISTER, code)
+        await asyncio.sleep(_WRITE_DELAY)
 
-        tid = self._next_tid()
-        request = struct.pack(
-            ">HHHBBHHBHH",
-            tid, 0, 11,
-            self._unit_id, 0x10,
-            SMA_LOGIN_REGISTER, 2, 4,
-            high_word, low_word,
-        )
-        try:
-            self._writer.write(request)
-            await self._writer.drain()
-            raw_header = await asyncio.wait_for(
-                self._reader.readexactly(6), timeout=self._timeout
-            )
-            _, _, length = struct.unpack(">HHH", raw_header)
-            await asyncio.wait_for(
-                self._reader.readexactly(length), timeout=self._timeout
-            )
-        except Exception as exc:
-            raise SMAModbusError(f"Grid Guard login failed: {exc}") from exc
-
-        await asyncio.sleep(0.1)  # 100 ms settle time
+    async def _write_power_register(self, address: int, value: int) -> None:
+        """Retry explicit temporary rejections of an idempotent power setting."""
+        for attempt in range(1, _WRITE_ATTEMPTS + 1):
+            try:
+                await self._write_u32_register(address, value)
+                return
+            except SMAModbusWriteError as exc:
+                # 0x01 can be state-dependent: retry it only for these known
+                # power registers. Invalid addresses/values and transport errors
+                # must propagate, rather than blindly resending a command.
+                if exc.code not in (0x01, 0x06) or attempt == _WRITE_ATTEMPTS:
+                    raise
+                delay = _WRITE_DELAY * attempt
+                _LOGGER.debug(
+                    "Power write at %d rejected (0x%02X), retry %d/%d in %.1f s",
+                    address, exc.code, attempt + 1, _WRITE_ATTEMPTS, delay,
+                )
+                await asyncio.sleep(delay)
 
     # ── Register helpers ──────────────────────────────────────────────────
 
@@ -385,29 +402,36 @@ class SMAModbusClient:
         """Set the active power limit as a percentage (0–100 %)."""
         percent = max(0.0, min(100.0, float(percent)))
 
-        async with self._lock:
-            if installer_password:
-                await self._login_grid_guard(installer_password)
-                await asyncio.sleep(0.1)
-
-            await self._write_u32_register(REG_POWER_LIMIT_PERCENT, round(percent))
-            await asyncio.sleep(0.1)
-            await self._write_u32_register(REG_ACTIVE_POWER_MODE, POWER_MODE_PERCENT)
+        await self._set_power_limit(
+            REG_POWER_LIMIT_PERCENT, round(percent), POWER_MODE_PERCENT,
+            installer_password,
+        )
 
     async def set_power_limit_watt(
         self, watts: int, installer_password: str = ""
     ) -> None:
         """Set the active power limit in Watts."""
-        watts = max(0, int(watts))
+        await self._set_power_limit(
+            REG_POWER_LIMIT_WATT, max(0, int(watts)), POWER_MODE_WATT,
+            installer_password,
+        )
 
+    async def _set_power_limit(
+        self, address: int, value: int, mode: int, installer_password: str
+    ) -> None:
+        """Serialize login, setpoint and mode, allowing parameter processing time."""
         async with self._lock:
-            if installer_password:
-                await self._login_grid_guard(installer_password)
-                await asyncio.sleep(0.1)
-
-            await self._write_u32_register(REG_POWER_LIMIT_WATT, watts)
-            await asyncio.sleep(0.1)
-            await self._write_u32_register(REG_ACTIVE_POWER_MODE, POWER_MODE_WATT)
+            try:
+                if installer_password:
+                    await self._login_grid_guard(installer_password)
+                await self._write_power_register(address, value)
+                await asyncio.sleep(_WRITE_DELAY)
+                await self._write_power_register(REG_ACTIVE_POWER_MODE, mode)
+            finally:
+                # Keep the coordinator's lock held during this settling period,
+                # including on failure, so the next slider call cannot rush in
+                # on a fresh TCP connection while this write is being processed.
+                await asyncio.sleep(_WRITE_DELAY)
 
     async def test_connection(self) -> dict:
         """
